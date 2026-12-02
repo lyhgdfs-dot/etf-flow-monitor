@@ -1,0 +1,76 @@
+name: Daily ETF Data Sync & Pages Publish
+
+on:
+  schedule:
+    # 北京时间周一至周五 09:45（抓取当日开盘前披露的 18 罗汉 PCF）
+    - cron: '45 1 * * 1-5'
+    # 北京时间周一至周五 21:10（抓取当日盘后沪深官方真实 ETF 份额并刷新 20 日基准）
+    - cron: '10 13 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: '回溯/增量拉取交易日数'
+        required: false
+        default: '5'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: etf-daily-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-and-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run incremental daily sync & export HTML
+        env:
+          TZ: Asia/Shanghai
+        run: |
+          DAYS="${{ github.event.inputs.days || '5' }}"
+          python3 cli.py daily-sync --days "$DAYS" --szse-days 3
+
+      - name: Verify exported HTML JS syntax
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile, pathlib
+          html = pathlib.Path("docs/index.html").read_text(encoding="utf-8")
+          assert len(html) > 50000, f"Exported HTML too small: {len(html)}"
+          scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+          assert scripts, "No <script> block found"
+          for s in scripts:
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                  tf.write(s)
+                  p = tf.name
+              r = subprocess.run(["node", "--check", p], capture_output=True, text=True)
+              pathlib.Path(p).unlink(missing_ok=True)
+              assert r.returncode == 0, f"JS syntax error: {r.stderr}"
+          print(f"Verified docs/index.html ({len(html):,} bytes)")
+          PY
+
+      - name: Commit and push updated data & dashboard
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/etf_monitor.db dist/etf_wechat_dashboard.html docs/index.html
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+            exit 0
+          fi
+          TS="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          git commit -m "chore(data): daily ETF flow & PCF sync (${TS})"
+          git push
