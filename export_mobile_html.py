@@ -820,7 +820,7 @@ function updateStaleBanners(liveDate) {
   if (liveDate && snapDate && liveDate > snapDate) {
     const daysDiff = Math.round((new Date(liveDate) - new Date(snapDate)) / 86400000);
     showBanner('intraStaleAlert', daysDiff >= 5
-      ? `<strong>基准提示：</strong>当前实时日期为 ${liveDate}，内嵌 20 日量比基准与 60 日校准表仍基于 ${snapDate}（已隔 ${daysDiff} 天），量比可能存在漂移，建议重新导出更新底座。`
+      ? `<strong>基准提示：</strong>当前实时日期为 ${liveDate}，内嵌 20 日量比基准与 60 日校准表仍基于 ${snapDate}（已隔 ${daysDiff} 天），量比可能存在漂移，待晚间自动同步后更新。`
       : '');
   } else {
     showBanner('intraStaleAlert', '');
@@ -828,15 +828,18 @@ function updateStaleBanners(liveDate) {
 
   if (liveDate && dailyDate && liveDate > dailyDate) {
     const gap = Math.round((new Date(liveDate) - new Date(dailyDate)) / 86400000);
-    showBanner('dailyStaleAlert', gap >= 2
-      ? `<strong>静态快照提示：</strong>本页官方日终份额数据截至 <code>${dailyDate}</code>（当前交易日 ${liveDate}），需在本地运行 <code>python3 cli.py init</code> 重新导出后刷新。`
+    // Weekend-aware check: on Mon/Tue gap across Sat+Sun is 3 days; warn when gap >= 4 or >= 2 on Tue-Fri
+    const liveDow = new Date(liveDate + 'T00:00:00+08:00').getDay();
+    const isLagging = (liveDow === 1) ? (gap >= 4) : (gap >= 2);
+    showBanner('dailyStaleAlert', isLagging
+      ? `<strong>收盘份额更新提示：</strong>本页官方日终份额数据截至 <code>${dailyDate}</code>（当前交易日 ${liveDate}）。沪深交易所于每日盘后披露官方份额，看板会在交易日晚间 21:00 后自动同步。`
       : '');
   } else {
     showBanner('dailyStaleAlert', '');
   }
 
   if (liveDate && pcfCurr && liveDate > pcfCurr) {
-    showBanner('pcfStaleAlert', `<strong>PCF 静态快照提示：</strong>18 罗汉持仓结构基于 <code>${pcfCurr}</code> 清单（重仓股涨跌幅为 ${liveDate} 实时值），如需当日最新调仓请在本地同步 PCF 后重导。`);
+    showBanner('pcfStaleAlert', `<strong>PCF 清单提示：</strong>18 罗汉持仓结构基于 <code>${pcfCurr}</code> 清单（重仓股涨跌幅为 ${liveDate} 实时值）；当日最新 PCF 会在每个交易日早盘（09:15 / 09:45）自动同步。`);
   } else {
     showBanner('pcfStaleAlert', '');
   }

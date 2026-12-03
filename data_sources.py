@@ -202,8 +202,20 @@ def fetch_sse_daily_shares(trade_date: str) -> Dict[str, float]:
 
 
 def fetch_szse_daily_shares_range_with_names(start_yyyymmdd: str, end_yyyymmdd: str) -> Dict[str, Dict[str, Tuple[str, float]]]:
-    """Fetch SZSE daily ETF (name, shares) for a date range via official ak.fund_scale_daily_szse."""
-    df = ak.fund_scale_daily_szse(start_date=start_yyyymmdd, end_date=end_yyyymmdd, symbol="ETF")
+    """Fetch SZSE daily ETF (name, shares) for a date range via official ak.fund_scale_daily_szse (with retries)."""
+    last_err = None
+    df = None
+    for attempt in range(3):
+        try:
+            df = ak.fund_scale_daily_szse(start_date=start_yyyymmdd, end_date=end_yyyymmdd, symbol="ETF")
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
     out: Dict[str, Dict[str, Tuple[str, float]]] = {}
     if df is None or df.empty:
         return out

@@ -212,11 +212,22 @@ def backfill_daily_shares(days: int = 65) -> dict:
         conn.execute(f"DELETE FROM daily_shares WHERE code NOT IN ({placeholders})", list(valid_36))
 
     inserted_36 = 0
+    first_dt = valid_ex_dates[0]
     for etf in BROAD_ETFS:
         code, ex = etf["code"], etf["ex"]
         kd = daily_kline.get(code, {})
-        prev_shares = None
-        amt_hist: List[float] = []
+        # Seed prior shares & 20D amount history from DB so incremental sync never zeroes day-0 delta
+        prior_rows = conn.execute(
+            """
+            SELECT shares, amount_yi FROM daily_shares
+            WHERE code = ? AND trade_date < ?
+            ORDER BY trade_date DESC LIMIT 20
+            """,
+            (code, first_dt),
+        ).fetchall()
+        prior_rows = list(reversed(prior_rows))
+        prev_shares = prior_rows[-1]["shares"] if (prior_rows and prior_rows[-1]["shares"] > 0) else None
+        amt_hist: List[float] = [float(r["amount_yi"]) for r in prior_rows if r["amount_yi"] is not None]
         rows_to_insert = []
         for dt in valid_ex_dates:
             k = kd.get(dt)
