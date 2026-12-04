@@ -122,6 +122,17 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 top_outflows_json TEXT,      -- Top15 净赎回 JSON
                 PRIMARY KEY (trade_date, universe)
             );
+
+            CREATE TABLE IF NOT EXISTS market_etf_shares (
+                trade_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT,
+                ex TEXT,
+                is_broad INTEGER,
+                category TEXT,
+                shares REAL,                 -- 官方总份额（份，与腾讯 p[76] 逐份一致）
+                PRIMARY KEY (trade_date, code)
+            );
             """
         )
     conn.close()

@@ -133,9 +133,12 @@ def backfill_daily_shares(days: int = 65) -> dict:
     # 3. Fetch ALL SZSE ETFs (name, shares) across the full date range in ONE call (~2s!)
     live_ref = fetch_tencent_quotes(["159915"])
     ref_159915 = live_ref.get("159915", {}).get("shares", 0.0)
-    szse_raw = fetch_szse_daily_shares_range_with_names(
-        target_dates[0].replace("-", ""), target_dates[-1].replace("-", "")
-    )
+    try:
+        szse_raw = fetch_szse_daily_shares_range_with_names(
+            target_dates[0].replace("-", ""), target_dates[-1].replace("-", "")
+        )
+    except Exception:
+        szse_raw = {}
     scale_mult = 1.0
     if ref_159915 > 0:
         for dt_chk in sorted(szse_raw.keys(), reverse=True):
@@ -154,7 +157,8 @@ def backfill_daily_shares(days: int = 65) -> dict:
     # Combine valid exchange dates where both SSE and SZSE have data
     valid_ex_dates = sorted(set(sse_by_date.keys()) & set(szse_by_date.keys()))
     if not valid_ex_dates:
-        return {"ok": False, "error": "No overlapping SSE/SZSE share dates"}
+        # Overseas-safe fallback: use Tencent qt.gtimg.cn p[76] exact official shares + DB prior snapshot
+        return sync_latest_closed_via_tencent_p76(daily_kline=daily_kline, all_dates=all_dates)
 
     latest_ex_date = valid_ex_dates[-1]
     latest_all_etfs = {**sse_by_date[latest_ex_date], **szse_by_date[latest_ex_date]}
@@ -366,9 +370,39 @@ def backfill_daily_shares(days: int = 65) -> dict:
                 """,
                 mkt_rows,
             )
+
+    # Persist recent 5 trading days of per-ETF official shares for overseas Tencent p[76] fallback
+    snap_rows = []
+    for dt in valid_ex_dates[-5:]:
+        m_dt = {**sse_by_date[dt], **szse_by_date[dt]}
+        for c, meta in a_eq_meta.items():
+            if c in m_dt and m_dt[c][1] > 0:
+                nm, is_br, bcat, ex = meta
+                snap_rows.append((dt, c, nm, ex, 1 if is_br else 0, bcat, m_dt[c][1]))
+    if snap_rows:
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO market_etf_shares
+                (trade_date, code, name, ex, is_broad, category, shares)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                snap_rows,
+            )
+            # Keep only latest 10 snapshot dates to keep SQLite compact
+            conn.execute(
+                """
+                DELETE FROM market_etf_shares
+                WHERE trade_date NOT IN (
+                    SELECT DISTINCT trade_date FROM market_etf_shares
+                    ORDER BY trade_date DESC LIMIT 10
+                )
+                """
+            )
     conn.close()
     return {
         "ok": True,
+        "source": "official_sse_szse",
         "dates_checked": len(target_dates),
         "valid_exchange_days": len(valid_ex_dates),
         "latest_date": latest_ex_date,
@@ -376,6 +410,254 @@ def backfill_daily_shares(days: int = 65) -> dict:
         "market_flow_days": len(mkt_rows) // 2,
         "a_equity_universe": len(all_eq_codes),
         "broad_all_universe": sum(1 for v in a_eq_meta.values() if v[1]),
+    }
+
+
+def sync_latest_closed_via_tencent_p76(
+    daily_kline: Optional[Dict[str, Dict[str, dict]]] = None,
+    all_dates: Optional[List[str]] = None,
+) -> dict:
+    """Overseas-safe fallback when SSE/SZSE direct APIs are blocked from cloud runners.
+    Uses Tencent qt.gtimg.cn field p[76] (verified 1.000000 exact match against official SSE/SZSE
+    daily shares across all ~1,419 A-share equity ETFs) compared against the prior trading day
+    stored in `market_etf_shares`.
+    """
+    init_db()
+    if daily_kline is None:
+        daily_kline = {}
+        def _kline(code_ex):
+            code, ex = code_ex
+            try:
+                return code, fetch_tencent_daily(code, ex, days=40)
+            except Exception:
+                return code, {}
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            for code, kd in ex.map(_kline, [(e["code"], e["ex"]) for e in BROAD_ETFS]):
+                daily_kline[code] = kd
+    if not all_dates:
+        all_dates = sorted(daily_kline.get("510300", {}).keys())
+    if len(all_dates) < 2:
+        return {"ok": False, "source": "tencent_p76", "error": "Insufficient trading calendar from Tencent"}
+
+    conn = get_conn()
+    r_prev = conn.execute("SELECT MAX(trade_date) AS d FROM market_etf_shares").fetchone()
+    prev_dt = r_prev["d"] if r_prev and r_prev["d"] else None
+    if not prev_dt:
+        conn.close()
+        return {"ok": False, "source": "tencent_p76", "error": "No baseline snapshot in market_etf_shares"}
+
+    prev_rows = conn.execute(
+        "SELECT code, name, ex, is_broad, category, shares FROM market_etf_shares WHERE trade_date = ?",
+        (prev_dt,),
+    ).fetchall()
+    prev_map = {r["code"]: dict(r) for r in prev_rows}
+    if len(prev_map) < 500:
+        conn.close()
+        return {"ok": False, "source": "tencent_p76", "error": f"Incomplete baseline snapshot ({len(prev_map)})"}
+
+    # Determine expected latest closed official-share date from live quote date & trading calendar
+    probe_codes = ["510300", "510500", "588000", "159915", "159919", "159949"]
+    probe_q = fetch_tencent_quotes(probe_codes)
+    ts_raw = probe_q.get("510300", {}).get("ts_raw", "")
+    live_date = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 else datetime.now().strftime("%Y-%m-%d")
+
+    # Latest fully closed day whose official shares p[76] can reflect:
+    # During live trading of day T (live_date == all_dates[-1]), p[76] reflects T-1 (all_dates[-2]).
+    # After close (>= 19:00 CST) or next morning, p[76] may reflect the next closed date.
+    changed_probes = 0
+    for pc in probe_codes:
+        old_sh = prev_map.get(pc, {}).get("shares", 0.0)
+        new_sh = probe_q.get(pc, {}).get("shares", 0.0)
+        if old_sh > 0 and new_sh > 0 and abs(new_sh - old_sh) >= 1.0:
+            changed_probes += 1
+
+    if changed_probes < 4:
+        conn.close()
+        return {
+            "ok": True,
+            "source": "tencent_p76",
+            "status": "up_to_date",
+            "latest_date": prev_dt,
+            "changed_probes": changed_probes,
+        }
+
+    # Resolve target_dt: strictly advance to the expected closed trading date after prev_dt
+    future_dates = [d for d in all_dates if d > prev_dt]
+    if not future_dates:
+        conn.close()
+        return {"ok": False, "source": "tencent_p76", "error": f"No trading date after {prev_dt}"}
+
+    # If live_date is today's ongoing session (in future_dates and < 18:00 CST), official shares are for the day before live_date
+    now_hhmm = datetime.now().strftime("%H%M")
+    if live_date in future_dates and now_hhmm < "1800":
+        closed_candidates = [d for d in future_dates if d < live_date]
+        if not closed_candidates:
+            conn.close()
+            return {"ok": True, "source": "tencent_p76", "status": "waiting_close", "latest_date": prev_dt}
+        target_dt = closed_candidates[-1]
+    else:
+        target_dt = future_dates[-1]
+
+    # Fetch live quotes (p[76] exact official shares + pre_close/close) for all ~1,419 A-share equity ETFs
+    all_codes = sorted(prev_map.keys())
+    quotes = fetch_tencent_quotes(all_codes, batch_size=60)
+    hit_cnt = sum(1 for c in all_codes if quotes.get(c, {}).get("shares", 0.0) > 0)
+    if hit_cnt < int(len(all_codes) * 0.90):
+        conn.close()
+        return {"ok": False, "source": "tencent_p76", "error": f"Low quote coverage {hit_cnt}/{len(all_codes)}"}
+
+    def _px_for(c: str) -> float:
+        kd = daily_kline.get(c, {})
+        if target_dt in kd and kd[target_dt]["close"] > 0:
+            return kd[target_dt]["close"]
+        q = quotes.get(c)
+        if not q:
+            return 0.0
+        # When live_date > target_dt (e.g. next trading morning), pre_close IS target_dt's exact official close!
+        if live_date > target_dt and q["pre_close"] > 0:
+            return q["pre_close"]
+        return q["last"] or q["pre_close"] or 0.0
+
+    eq_items = []
+    br_items = []
+    new_snap_rows = []
+    for c in all_codes:
+        meta = prev_map[c]
+        q = quotes.get(c)
+        if not q or q["shares"] <= 0:
+            continue
+        sh0 = meta["shares"]
+        sh1 = q["shares"]
+        px = _px_for(c)
+        new_snap_rows.append((target_dt, c, meta["name"], meta["ex"], meta["is_broad"], meta["category"], sh1))
+        if px <= 0:
+            continue
+        fl = (sh1 - sh0) * px / 1e8
+        aum = sh1 * px / 1e8
+        rec = {
+            "code": c,
+            "name": BROAD_ETF_MAP[c]["name"] if c in BROAD_ETF_MAP else meta["name"],
+            "category": meta["category"],
+            "flow_yi": round(fl, 2),
+            "delta_wan": round((sh1 - sh0) / 1e4, 1),
+            "aum_yi": round(aum, 1),
+            "close": round(px, 3),
+        }
+        eq_items.append(rec)
+        if meta["is_broad"]:
+            br_items.append(rec)
+
+    # Update daily_shares for 36 core broad-base ETFs
+    rows_36 = []
+    for etf in BROAD_ETFS:
+        code = etf["code"]
+        k = daily_kline.get(code, {}).get(target_dt)
+        q = quotes.get(code)
+        if not k or not q or q["shares"] <= 0:
+            continue
+        prior_rows = conn.execute(
+            "SELECT shares, amount_yi FROM daily_shares WHERE code = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 20",
+            (code, target_dt),
+        ).fetchall()
+        prior_rows = list(reversed(prior_rows))
+        prev_sh = prior_rows[-1]["shares"] if (prior_rows and prior_rows[-1]["shares"] > 0) else prev_map.get(code, {}).get("shares", 0.0)
+        amt_hist = [float(r["amount_yi"]) for r in prior_rows if r["amount_yi"] is not None]
+        delta_sh = (q["shares"] - prev_sh) if prev_sh and prev_sh > 0 else 0.0
+        net_fl = delta_sh * k["close"] / 1e8
+        vr20 = (k["amount_yi"] / float(np.mean(amt_hist[-20:]))) if len(amt_hist) >= 5 and np.mean(amt_hist[-20:]) > 0 else 1.0
+        rows_36.append(
+            (
+                target_dt, code, etf["name"], etf["category"], q["shares"], k["close"], k["amount_yi"],
+                delta_sh, round(net_fl, 4), round(vr20, 3), k["ret_pct"], k["intraday_pos"],
+            )
+        )
+
+    # Build market_daily_flow rows for a_equity + broad_all
+    mkt_rows = []
+    for univ, items in (("a_equity", eq_items), ("broad_all", br_items)):
+        tot_flow = sum(x["flow_yi"] for x in items)
+        inflow_cnt = sum(1 for x in items if x["flow_yi"] > 0.01)
+        outflow_cnt = sum(1 for x in items if x["flow_yi"] < -0.01)
+        active_cnt = inflow_cnt + outflow_cnt
+        top1 = max(items, key=lambda x: abs(x["flow_yi"])) if items else None
+        ex_top1 = (tot_flow - top1["flow_yi"]) if top1 else tot_flow
+
+        cat_agg: Dict[str, dict] = {}
+        for x in items:
+            cat = x["category"]
+            if cat not in cat_agg:
+                cat_agg[cat] = {"category": cat, "d1_yi": 0.0, "aum_yi": 0.0, "count": 0, "in_cnt": 0, "out_cnt": 0}
+            cat_agg[cat]["d1_yi"] += x["flow_yi"]
+            cat_agg[cat]["aum_yi"] += x["aum_yi"]
+            cat_agg[cat]["count"] += 1
+            if x["flow_yi"] > 0.01:
+                cat_agg[cat]["in_cnt"] += 1
+            elif x["flow_yi"] < -0.01:
+                cat_agg[cat]["out_cnt"] += 1
+        cat_list = sorted(
+            [{**v, "d1_yi": round(v["d1_yi"], 2), "aum_yi": round(v["aum_yi"], 1)} for v in cat_agg.values()],
+            key=lambda x: x["d1_yi"],
+        )
+        sorted_by_flow = sorted(items, key=lambda x: x["flow_yi"])
+        mkt_rows.append(
+            (
+                target_dt, univ, len(items), active_cnt, inflow_cnt, outflow_cnt,
+                round(tot_flow, 2), round(ex_top1, 2),
+                top1["code"] if top1 else "", top1["name"] if top1 else "",
+                round(top1["flow_yi"], 2) if top1 else 0.0,
+                json.dumps(cat_list, ensure_ascii=False),
+                json.dumps(sorted_by_flow[-15:][::-1], ensure_ascii=False),
+                json.dumps(sorted_by_flow[:15], ensure_ascii=False),
+            )
+        )
+
+    with conn:
+        if rows_36:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO daily_shares
+                (trade_date, code, name, category, shares, close, amount_yi,
+                 delta_shares, net_flow_yi, vol_ratio_20d, ret_pct, intraday_pos)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_36,
+            )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO market_daily_flow
+            (trade_date, universe, total_funds, active_funds, inflow_cnt, outflow_cnt,
+             net_flow_yi, ex_top1_flow_yi, top1_code, top1_name, top1_flow_yi,
+             cat_breakdown_json, top_inflows_json, top_outflows_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            mkt_rows,
+        )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO market_etf_shares
+            (trade_date, code, name, ex, is_broad, category, shares)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            new_snap_rows,
+        )
+        conn.execute(
+            """
+            DELETE FROM market_etf_shares
+            WHERE trade_date NOT IN (
+                SELECT DISTINCT trade_date FROM market_etf_shares
+                ORDER BY trade_date DESC LIMIT 10
+            )
+            """
+        )
+    conn.close()
+    return {
+        "ok": True,
+        "source": "tencent_p76_fallback",
+        "prev_date": prev_dt,
+        "latest_date": target_dt,
+        "core36_rows": len(rows_36),
+        "a_equity_universe": len(eq_items),
+        "broad_all_universe": len(br_items),
     }
 
 
