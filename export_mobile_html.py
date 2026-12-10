@@ -86,6 +86,9 @@ HTML_TEMPLATE = r"""<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
 <meta name="format-detection" content="telephone=no" />
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+<meta http-equiv="Pragma" content="no-cache" />
+<meta http-equiv="Expires" content="0" />
 <title>ETF实时申赎与18罗汉看板</title>
 <style>
   /* VIS Semantic Tokens (oled-micro-ui vis + local investment redline: 升蓝降橙、红仅告警, WCAG AA verified) */

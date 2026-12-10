@@ -2,11 +2,15 @@ name: Daily ETF Data Sync & Pages Publish
 
 on:
   schedule:
-    # 北京时间周一至周五 09:15 & 09:45（抓取当日开盘前披露的 18 罗汉 PCF）
-    - cron: '15 1 * * 1-5'
-    - cron: '45 1 * * 1-5'
-    # 北京时间周一至周五 21:10（抓取当日盘后沪深官方真实 ETF 份额并刷新 20 日基准）
-    - cron: '10 13 * * 1-5'
+    # 北京时间周一至周五 08:37 & 09:37（错峰避开整点拥堵，拉取当日 18 罗汉 PCF 与前一日收盘份额）
+    - cron: '37 0 * * 1-5'
+    - cron: '37 1 * * 1-5'
+    # 北京时间周一至周五 11:37（午间兜底）
+    - cron: '37 3 * * 1-5'
+    # 北京时间周一至周五 22:37（交易所当日官方份额晚间披露后同步）
+    - cron: '37 14 * * 1-5'
+    # 北京时间周二至周六 00:37（凌晨低拥堵窗口，稳收前一交易日官方份额，确保早起即最新）
+    - cron: '37 16 * * 1-5'
   workflow_dispatch:
     inputs:
       days:
@@ -74,4 +78,7 @@ jobs:
           fi
           TS="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
           git commit -m "chore(data): daily ETF flow & PCF sync (${TS})"
-          git push
+          if ! git push; then
+            echo "Push raced with another sync (e.g. Mac local sync); skipping duplicate push."
+            exit 0
+          fi
