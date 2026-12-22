@@ -46,6 +46,9 @@ def _load_baselines_dict() -> dict:
     return out
 
 
+MAX_PCF_PAIRS_HTML = 15  # 网页端仅内嵌最近 15 个交易日跨日对比，锁定单文件体积 <1 MB
+
+
 def build_snapshot_payload() -> dict:
     intra = get_intraday_dashboard_data()
     daily = get_daily_flow_summary()
@@ -55,7 +58,8 @@ def build_snapshot_payload() -> dict:
     pcf_by_pair = {}
     avail = pcf_latest.get("avail_dates", []) if pcf_latest.get("ok") else []
     if avail:
-        for i in range(len(avail) - 1):
+        max_pairs = min(len(avail) - 1, MAX_PCF_PAIRS_HTML)
+        for i in range(max_pairs):
             curr_d, prev_d = avail[i], avail[i + 1]
             key = f"{prev_d}→{curr_d}"
             pcf_by_pair[key] = analyze_pcf(curr_date=curr_d, prev_date=prev_d)
@@ -1417,7 +1421,7 @@ def export_html(out_path: Path = None) -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     target = Path(out_path) if out_path else (DIST_DIR / "etf_wechat_dashboard.html")
     payload = build_snapshot_payload()
-    json_str = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    json_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     html = HTML_TEMPLATE.replace("__SNAPSHOT_JSON__", json_str)
     target.write_text(html, encoding="utf-8")
     return target

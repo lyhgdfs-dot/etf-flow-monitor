@@ -136,3 +136,43 @@ def init_db(db_path: Optional[Path] = None) -> None:
             """
         )
     conn.close()
+
+
+def prune_old_data(
+    db_path: Optional[Path] = None,
+    keep_daily_days: int = 90,
+    keep_pcf_days: int = 45,
+    keep_tick_days: int = 10,
+    keep_share_snap_days: int = 10,
+) -> dict:
+    """Keep SQLite DB permanently bounded so Git repo & daily sync never bloat."""
+    conn = get_conn(db_path)
+    rules = [
+        ("daily_shares", keep_daily_days),
+        ("market_daily_flow", keep_daily_days),
+        ("pcf_header", keep_pcf_days),
+        ("pcf_components", keep_pcf_days),
+        ("stock_prices", keep_pcf_days),
+        ("intraday_ticks", keep_tick_days),
+        ("market_etf_shares", keep_share_snap_days),
+    ]
+    deleted = {}
+    with conn:
+        for table, keep_n in rules:
+            cur = conn.execute(
+                f"""
+                DELETE FROM {table}
+                WHERE trade_date NOT IN (
+                    SELECT DISTINCT trade_date FROM {table}
+                    ORDER BY trade_date DESC LIMIT ?
+                )
+                """,
+                (keep_n,),
+            )
+            deleted[table] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    total_deleted = sum(deleted.values())
+    if total_deleted > 0:
+        conn.execute("VACUUM")
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    return {"total_deleted": total_deleted, "by_table": deleted}

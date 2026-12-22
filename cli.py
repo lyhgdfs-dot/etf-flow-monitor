@@ -81,10 +81,12 @@ def cmd_daily_sync(args):
     except Exception as e:
         print(f"      [WARN] PCF 同步跳过: {e}")
 
-    print("[5/5] 刷盘 SQLite WAL 并导出 dist/ 与 docs/index.html...")
-    conn = get_conn()
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    conn.close()
+    print("[5/5] 滚动清理过期缓存、刷盘 SQLite 并导出 dist/ 与 docs/index.html...")
+    from storage import prune_old_data
+
+    pruned = prune_old_data()
+    if pruned["total_deleted"] > 0:
+        print(f"      已滚动清理 {pruned['total_deleted']} 条过期记录并压缩数据库: {pruned['by_table']}")
     p1 = export_html(None)
     p2 = export_html("docs/index.html")
     print(f"      已导出: {p1}")
